@@ -104,6 +104,7 @@ export function CashFlowList({
   const [transferOpen, setTransferOpen] = useState(false);
 
   // Форма расхода
+  const [expenseAccountId, setExpenseAccountId] = useState(defaultOperationAccountId);
   const [expenseDate, setExpenseDate] = useState(new Date().toISOString().split('T')[0]);
   const [expenseCategory, setExpenseCategory] = useState('');
   const [expenseDescription, setExpenseDescription] = useState('');
@@ -152,7 +153,7 @@ export function CashFlowList({
   }, { income: 0, expense: 0, payout: 0 });
 
   const handleCreateExpense = async () => {
-    if (!defaultOperationAccountId || !expenseCategory || !expenseAmount) {
+    if (!expenseAccountId || !expenseCategory || !expenseAmount) {
       setError('Заполните все поля');
       return;
     }
@@ -160,23 +161,24 @@ export function CashFlowList({
     setLoading(true);
     setError('');
 
-    try {
-      await createExpense({
-        account_id: defaultOperationAccountId,
-        date: expenseDate,
-        category_id: expenseCategory,
-        description: expenseDescription,
-        amount: parseFloat(expenseAmount)
-      });
+    const result = await createExpense({
+      account_id: expenseAccountId,
+      date: expenseDate,
+      category_id: expenseCategory,
+      description: expenseDescription,
+      amount: parseFloat(expenseAmount)
+    });
 
-      setExpenseOpen(false);
-      resetExpenseForm();
-      router.refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка');
-    } finally {
+    if (result.error) {
+      setError(result.error);
       setLoading(false);
+      return;
     }
+
+    setExpenseOpen(false);
+    resetExpenseForm();
+    router.refresh();
+    setLoading(false);
   };
 
   const handleCreatePayout = async () => {
@@ -255,6 +257,7 @@ export function CashFlowList({
   };
 
   const resetExpenseForm = () => {
+    setExpenseAccountId(defaultOperationAccountId);
     setExpenseDate(new Date().toISOString().split('T')[0]);
     setExpenseCategory('');
     setExpenseDescription('');
@@ -533,6 +536,29 @@ export function CashFlowList({
           </DialogHeader>
 
           <div className="space-y-4">
+            {error && (
+              <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg text-sm">
+                {error}
+              </div>
+            )}
+
+            <div>
+              <label className="block text-sm font-medium mb-1.5">Счёт (списание из фонда)</label>
+              <Select value={expenseAccountId} onValueChange={setExpenseAccountId}>
+                <SelectTrigger>
+                  <SelectValue placeholder="Выберите счёт" />
+                </SelectTrigger>
+                <SelectContent>
+                  {accounts.map(acc => (
+                    <SelectItem key={acc.id} value={acc.id}>
+                      {acc.name} (фонд: {formatCurrency(Number(acc.current_fund_balance))})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-gray-500 mt-1">Расход списывается из резервного фонда выбранного счёта</p>
+            </div>
+
             <div>
               <label className="block text-sm font-medium mb-1.5">Дата</label>
               <Input
@@ -581,7 +607,7 @@ export function CashFlowList({
             <Button
               onClick={handleCreateExpense}
               loading={loading}
-              disabled={!defaultOperationAccountId || !expenseCategory || !expenseAmount}
+              disabled={!expenseAccountId || !expenseCategory || !expenseAmount}
             >
               Добавить
             </Button>

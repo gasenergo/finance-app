@@ -2,6 +2,7 @@
 'use server';
 
 import { createClient } from '@/lib/supabase/server';
+import { createAdminClient } from '@/lib/supabase/admin';
 import { revalidatePath } from 'next/cache';
 import { requireAdmin } from '@/lib/auth';
 
@@ -88,25 +89,31 @@ export async function createExpense(data: {
   category_id: string;
   description: string;
   amount: number;
-}) {
-  const userId = await requireAdmin();
-  const supabase = await createClient();
+}): Promise<{ data?: TransactionWithRelations; error?: string }> {
+  let userId: string;
+  try {
+    userId = await requireAdmin();
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : 'Нет прав доступа' };
+  }
+
+  const adminClient = createAdminClient();
 
   if (!data.account_id) {
-    throw new Error('Выберите расчётный счёт');
+    return { error: 'Выберите расчётный счёт' };
   }
 
   // Списываем из резервного фонда выбранного счёта (RPC проверит остаток и заблокирует строку)
-  const { error: fundError } = await supabase.rpc('decrement_fund', {
+  const { error: fundError } = await adminClient.rpc('decrement_fund', {
     p_amount: data.amount,
     p_account_id: data.account_id
   });
 
   if (fundError) {
-    throw new Error(fundError.message);
+    return { error: fundError.message };
   }
 
-  const { data: transaction, error } = await supabase
+  const { data: transaction, error } = await adminClient
     .from('transactions')
     .insert({
       account_id: data.account_id,
@@ -126,25 +133,25 @@ export async function createExpense(data: {
 
   if (error) {
     // Откатываем списание из фонда при ошибке записи транзакции
-    const { data: acc } = await supabase
+    const { data: acc } = await adminClient
       .from('accounts')
       .select('current_fund_balance')
       .eq('id', data.account_id)
       .single();
 
     if (acc) {
-      await supabase
+      await adminClient
         .from('accounts')
         .update({ current_fund_balance: Number(acc.current_fund_balance) + Number(data.amount) })
         .eq('id', data.account_id);
     }
-    throw error;
+    return { error: error.message };
   }
 
   revalidatePath('/cashflow');
   revalidatePath('/');
 
-  return transaction;
+  return { data: transaction as TransactionWithRelations };
 }
 
 export async function createPayout(data: {
