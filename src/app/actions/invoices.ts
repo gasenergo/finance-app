@@ -34,17 +34,15 @@ export async function getInvoices(accountId?: string) {
 
 async function getNextInvoiceNumber(
   supabase: Awaited<ReturnType<typeof createClient>>,
-  accountId: string
+  _accountId: string
 ): Promise<string> {
-  const { data: existing } = await supabase
-    .from('invoices')
-    .select('invoice_number')
-    .eq('account_id', accountId);
+  // Глобальная нумерация: уникальный индекс часто на invoice_number (не по account_id).
+  void _accountId;
+  const { data: existing } = await supabase.from('invoices').select('invoice_number');
 
-  // Новые акты нумеруются простыми числами: 10, 11, 12… внутри каждого счёта.
   const plainNumbers = (existing ?? [])
-    .map(row => String(row.invoice_number).trim())
-    .filter(s => /^\d+$/.test(s))
+    .map((row) => String(row.invoice_number).trim())
+    .filter((s) => /^\d+$/.test(s))
     .map(Number);
 
   const next = plainNumbers.length > 0 ? Math.max(...plainNumbers) + 1 : 10;
@@ -56,10 +54,9 @@ export async function createInvoice(clientId: string, jobIds: string[], accountI
   const userId = await getCurrentUserId();
 
   if (!clientId || jobIds.length === 0) {
-    throw new Error('Укажите клиента и хотя бы одну работу');
+    throw new Error('Необходимо выбрать клиента и хотя бы одну работу');
   }
 
-  // Получаем работы, их суммы и привязку к счёту
   const { data: jobs, error: jobsError } = await supabase
     .from('jobs')
     .select('id, amount, account_id')
@@ -69,13 +66,12 @@ export async function createInvoice(clientId: string, jobIds: string[], accountI
   if (jobsError) throw jobsError;
 
   if (!jobs || jobs.length === 0) {
-    throw new Error('Работы не найдены или уже в акте');
+    throw new Error('Работы не найдены или уже не доступны');
   }
 
-  // Проверяем, что все выбранные работы относятся к одному счёту
-  const uniqueAccountIds = Array.from(new Set(jobs.map(j => j.account_id)));
+  const uniqueAccountIds = Array.from(new Set(jobs.map((j) => j.account_id)));
   if (uniqueAccountIds.length > 1) {
-    throw new Error('Нельзя объединить в один акт работы из разных филиалов (счетов)');
+    throw new Error('Нельзя объединять в один счёт работы из разных счетов (банков)!');
   }
 
   const resolvedAccountId = accountId || uniqueAccountIds[0];
@@ -85,45 +81,55 @@ export async function createInvoice(clientId: string, jobIds: string[], accountI
 
   const totalAmount = jobs.reduce((sum, job) => sum + Number(job.amount), 0);
 
-  // Генерируем номер счёта внутри выбранного филиала
-  const invoiceNumber = await getNextInvoiceNumber(supabase, resolvedAccountId);
+  const maxAttempts = 8;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const invoiceNumber = await getNextInvoiceNumber(supabase, resolvedAccountId);
 
-  // Создаём счёт
-  const { data: invoice, error } = await supabase
-    .from('invoices')
-    .insert({
-      account_id: resolvedAccountId,
-      invoice_number: invoiceNumber,
-      client_id: clientId,
-      total_amount: totalAmount,
-      status: 'draft',
-      created_by: userId
-    })
-    .select()
-    .single();
+    const { data: invoice, error } = await supabase
+      .from('invoices')
+      .insert({
+        account_id: resolvedAccountId,
+        invoice_number: invoiceNumber,
+        client_id: clientId,
+        total_amount: totalAmount,
+        status: 'draft',
+        created_by: userId,
+      })
+      .select()
+      .single();
 
-  if (error) throw error;
+    if (error) {
+      if ((error as { code?: string }).code === '23505') {
+        continue;
+      }
+      throw error;
+    }
 
-  // Связываем работы со счётом
-  const { error: linkError } = await supabase.from('invoice_jobs').insert(
-    jobIds.map(jobId => ({ invoice_id: invoice.id, job_id: jobId }))
-  );
+    const { error: linkError } = await supabase.from('invoice_jobs').insert(
+      jobIds.map((jobId) => ({ invoice_id: invoice.id, job_id: jobId }))
+    );
 
-  if (linkError) throw linkError;
+    if (linkError) {
+      // пытаемся не оставить «висячий» счёт без связей
+      await supabase.from('invoices').delete().eq('id', invoice.id);
+      throw linkError;
+    }
 
-  // Обновляем статус работ
-  const { error: jobStatusError } = await supabase
-    .from('jobs')
-    .update({ status: 'invoiced' })
-    .in('id', jobIds);
+    const { error: jobStatusError } = await supabase
+      .from('jobs')
+      .update({ status: 'invoiced' })
+      .in('id', jobIds);
 
-  if (jobStatusError) throw jobStatusError;
+    if (jobStatusError) throw jobStatusError;
 
-  revalidatePath('/jobs');
-  revalidatePath('/invoices');
-  revalidatePath('/');
+    revalidatePath('/jobs');
+    revalidatePath('/invoices');
+    revalidatePath('/');
 
-  return invoice;
+    return invoice;
+  }
+
+  throw new Error('Не удалось создать счёт: конфликт номеров. Попробуйте ещё раз.');
 }
 
 export async function updateInvoiceStatus(invoiceId: string, status: 'draft' | 'sent' | 'cancelled') {
@@ -137,7 +143,6 @@ export async function updateInvoiceStatus(invoiceId: string, status: 'draft' | '
 
   if (error) throw error;
 
-  // Если отменён — возвращаем работы в статус available
   if (status === 'cancelled') {
     const { data: invoiceJobs } = await supabase
       .from('invoice_jobs')
@@ -148,7 +153,7 @@ export async function updateInvoiceStatus(invoiceId: string, status: 'draft' | '
       const { error: jobError } = await supabase
         .from('jobs')
         .update({ status: 'available' })
-        .in('id', invoiceJobs.map(ij => ij.job_id));
+        .in('id', invoiceJobs.map((ij) => ij.job_id));
 
       if (jobError) throw jobError;
     }
@@ -169,7 +174,6 @@ export async function markInvoiceAsPaid(invoiceId: string, participantIds: strin
     throw new Error('Выберите хотя бы одного участника');
   }
 
-  // Получаем счёт с клиентом и работами
   const { data: invoice } = await supabase
     .from('invoices')
     .select(`
@@ -188,8 +192,6 @@ export async function markInvoiceAsPaid(invoiceId: string, participantIds: strin
 
   const accountId: string = invoice.account_id;
 
-
-  // Проверяем наличие существующих транзакций дохода по этому акту
   const { data: existingIncomeTxs, error: txError } = await supabase
     .from('transactions')
     .select('id')
@@ -198,42 +200,34 @@ export async function markInvoiceAsPaid(invoiceId: string, participantIds: strin
     .limit(1);
 
   if (txError) {
-    throw new Error(`Ошибка при проверке транзакций: ${txError.message}`);
+    throw new Error(`Ошибка при проверке существующих записей: ${txError.message}`);
   }
 
   if (existingIncomeTxs && existingIncomeTxs.length > 0) {
-    throw new Error('Для этого акта уже существует транзакция дохода');
+    throw new Error('Для этого счёта уже созданы записи');
   }
 
-  // Получаем настройки, фонд конкретного счёта и активных участников
   const [{ data: account }, { data: participants }] = await Promise.all([
-    supabase
-      .from('accounts')
-      .select('*')
-      .eq('id', accountId)
-      .single(),
-  
+    supabase.from('accounts').select('*').eq('id', accountId).single(),
+
     supabase
       .from('profiles')
       .select('id, full_name, participant_type, percentage_rate')
       .eq('is_active', true)
-      .not('participant_type', 'is', null)
+      .not('participant_type', 'is', null),
   ]);
 
-  if (!account) throw new Error('Расчётный счёт не найден');
+  if (!account) throw new Error('Банковский счёт не найден');
 
-  // Преобразуем участников
-  const mappedParticipants: Participant[] = (participants || []).map(p => ({
+  const mappedParticipants: Participant[] = (participants || []).map((p) => ({
     id: p.id,
     full_name: p.full_name,
     type: p.participant_type as 'partner' | 'percentage',
-    rate: p.percentage_rate
+    rate: p.percentage_rate,
   }));
 
-  // Определяем ставку налога (индивидуальная клиента или базовая ставка счёта)
   const taxRate = invoice.client?.tax_rate ?? Number(account.tax_rate);
 
- // Рассчитываем распределение только для выбранных участников
   const distribution = calculateDistribution(
     Number(invoice.total_amount),
     {
@@ -246,136 +240,126 @@ export async function markInvoiceAsPaid(invoiceId: string, participantIds: strin
     participantIds
   );
 
-  // Получаем ID системных категорий
   const { data: categories } = await supabase
     .from('expense_categories')
     .select('id, slug')
     .in('slug', ['tax', 'fund_contribution']);
 
-  const categoryMap = new Map(categories?.map(c => [c.slug, c.id]) || []);
+  const categoryMap = new Map(categories?.map((c) => [c.slug, c.id]) || []);
 
-  // === СОЗДАЁМ ТРАНЗАКЦИИ ===
   const date = new Date().toISOString().split('T')[0];
   const timestamp = new Date().toISOString();
 
   const rollbacks: Array<() => Promise<void>> = [];
 
   try {
-    // 1. Доход на счёт акта
     const incomeResult = await supabase.from('transactions').insert({
       date,
       type: 'income',
       account_id: accountId,
-      description: `Оплата акта ${invoice.invoice_number}`,
+      description: `Оплата счёта ${invoice.invoice_number}`,
       amount: invoice.total_amount,
       related_invoice_id: invoiceId,
-      created_by: userId
+      created_by: userId,
     });
-    if (incomeResult.error) throw new Error(`Не удалось записать доход: ${incomeResult.error.message}`);
+    if (incomeResult.error) throw new Error(`Ошибка создания транзакции: ${incomeResult.error.message}`);
 
-    // 2. Налоги
     if (distribution.breakdown.taxAmount > 0) {
       const taxResult = await supabase.from('transactions').insert({
         date,
         type: 'expense',
         account_id: accountId,
         category_id: categoryMap.get('tax'),
-        description: `Налог по акту ${invoice.invoice_number}`,
+        description: `Налог по счёту ${invoice.invoice_number}`,
         amount: distribution.breakdown.taxAmount,
         related_invoice_id: invoiceId,
-        created_by: userId
+        created_by: userId,
       });
-      if (taxResult.error) throw new Error(`Не удалось записать налог: ${taxResult.error.message}`);
+      if (taxResult.error) throw new Error(`Ошибка создания транзакции налога: ${taxResult.error.message}`);
     }
 
-    // 3. Отчисление в фонд
     if (distribution.breakdown.fundContribution > 0) {
       const fundTxResult = await supabase.from('transactions').insert({
         date,
         type: 'expense',
         account_id: accountId,
         category_id: categoryMap.get('fund_contribution'),
-        description: `Отчисление в фонд по акту ${invoice.invoice_number}`,
+        description: `Отчисление в фонд по счёту ${invoice.invoice_number}`,
         amount: distribution.breakdown.fundContribution,
         related_invoice_id: invoiceId,
-        created_by: userId
+        created_by: userId,
       });
-      if (fundTxResult.error) throw new Error(`Не удалось записать отчисление в фонд: ${fundTxResult.error.message}`);
+      if (fundTxResult.error) throw new Error(`Ошибка создания транзакции фонда: ${fundTxResult.error.message}`);
     }
 
-    // 4. Обновляем баланс резервного фонда конкретного счёта
     const fundResult = await supabase
       .from('accounts')
       .update({
         current_fund_balance: distribution.breakdown.newFundBalance,
-        updated_at: timestamp
+        updated_at: timestamp,
       })
       .eq('id', accountId);
-    if (fundResult.error) throw new Error(`Не удалось обновить фонд: ${fundResult.error.message}`);
+    if (fundResult.error) throw new Error(`Ошибка обновления фонда: ${fundResult.error.message}`);
 
     rollbacks.push(async () => {
       await supabase
         .from('accounts')
         .update({
           current_fund_balance: account.current_fund_balance,
-          updated_at: timestamp
+          updated_at: timestamp,
         })
         .eq('id', accountId);
     });
 
-    // 5. Обновляем балансы участников в разрезе этого счёта
     for (const update of distribution.balanceUpdates) {
       const balanceResult = await supabase.rpc('increment_balance', {
         p_user_id: update.userId,
         p_amount: update.amount,
-        p_account_id: accountId
+        p_account_id: accountId,
       });
-      if (balanceResult.error) throw new Error(`Не удалось начислить баланс: ${balanceResult.error.message}`);
+      if (balanceResult.error) throw new Error(`Ошибка обновления баланса: ${balanceResult.error.message}`);
 
       rollbacks.push(async () => {
         await supabase.rpc('decrement_balance', {
           p_user_id: update.userId,
           p_amount: update.amount,
-          p_account_id: accountId
+          p_account_id: accountId,
         });
       });
     }
 
-    // 6. Сохраняем участников счёта (для истории)
     const participantsResult = await supabase.from('invoice_participants').insert(
-      participantIds.map(id => ({
+      participantIds.map((id) => ({
         invoice_id: invoiceId,
-        user_id: id
+        user_id: id,
       }))
     );
-    if (participantsResult.error) throw new Error(`Не удалось сохранить участников: ${participantsResult.error.message}`);
+    if (participantsResult.error) throw new Error(`Ошибка записи участников: ${participantsResult.error.message}`);
 
-    // 7. Обновляем статус счёта
     const invoiceResult = await supabase
       .from('invoices')
       .update({
         status: 'paid',
         paid_at: timestamp,
-        updated_at: timestamp
+        updated_at: timestamp,
       })
       .eq('id', invoiceId);
-    if (invoiceResult.error) throw new Error(`Не удалось обновить счёт: ${invoiceResult.error.message}`);
+    if (invoiceResult.error) throw new Error(`Ошибка обновления счёта: ${invoiceResult.error.message}`);
 
-    // 8. Обновляем статус работ
     const jobIds = invoice.jobs?.map((j: { job: { id: string } }) => j.job.id) || [];
     if (jobIds.length > 0) {
       const jobsResult = await supabase
         .from('jobs')
         .update({ status: 'paid' })
         .in('id', jobIds);
-      if (jobsResult.error) throw new Error(`Не удалось обновить статус работ: ${jobsResult.error.message}`);
+      if (jobsResult.error) throw new Error(`Ошибка обновления статуса работ: ${jobsResult.error.message}`);
     }
   } catch (error) {
     for (const rollback of rollbacks.reverse()) {
       try {
         await rollback();
       } catch {
-        // Игнорируем ошибки отката, чтобы сохранить исходную ошибку
+        // ignore
       }
     }
     throw error;
@@ -388,7 +372,7 @@ export async function markInvoiceAsPaid(invoiceId: string, participantIds: strin
 
   return {
     success: true,
-    breakdown: distribution.breakdown
+    breakdown: distribution.breakdown,
   };
 }
 
@@ -396,40 +380,27 @@ export async function deleteInvoice(invoiceId: string) {
   await requireAdmin();
   const supabase = await createClient();
 
-  const { data: invoice } = await supabase
-    .from('invoices')
-    .select('status')
-    .eq('id', invoiceId)
-    .single();
+  const { data: invoice } = await supabase.from('invoices').select('status').eq('id', invoiceId).single();
 
   if (!invoice) throw new Error('Счёт не найден');
-  if (invoice.status === 'paid') throw new Error('Нельзя удалить оплаченный акт');
+  if (invoice.status === 'paid') throw new Error('Нельзя удалить оплаченный счёт');
 
-  const { data: invoiceJobs } = await supabase
-    .from('invoice_jobs')
-    .select('job_id')
-    .eq('invoice_id', invoiceId);
+  const { data: invoiceJobs } = await supabase.from('invoice_jobs').select('job_id').eq('invoice_id', invoiceId);
 
   if (invoiceJobs && invoiceJobs.length > 0) {
     const { error: jobError } = await supabase
       .from('jobs')
       .update({ status: 'available' })
-      .in('id', invoiceJobs.map(ij => ij.job_id));
+      .in('id', invoiceJobs.map((ij) => ij.job_id));
 
     if (jobError) throw jobError;
   }
 
-  const { error: linkError } = await supabase
-    .from('invoice_jobs')
-    .delete()
-    .eq('invoice_id', invoiceId);
+  const { error: linkError } = await supabase.from('invoice_jobs').delete().eq('invoice_id', invoiceId);
 
   if (linkError) throw linkError;
 
-  const { error } = await supabase
-    .from('invoices')
-    .delete()
-    .eq('id', invoiceId);
+  const { error } = await supabase.from('invoices').delete().eq('id', invoiceId);
 
   if (error) throw error;
 
