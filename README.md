@@ -186,6 +186,18 @@ WHERE jobs.work_type_id = wt.id;
 
 Эти функции должны атомарно обновлять `balances.available_amount / total_earned / total_withdrawn` и `fund.current_balance`.
 
+## Нумерация актов по филиалам
+
+В базе на `invoices.invoice_number` может быть глобальный UNIQUE-индекс `invoices_invoice_number_key`; он не позволяет двум филиалам использовать одинаковые номера (например, «10» и в Москве, и в Саратове). Чтобы нумерация была независимой для каждого филиала, нужно заменить его на составной уникальный индекс `(account_id, invoice_number)`:
+
+```sql
+ALTER TABLE public.invoices DROP CONSTRAINT IF EXISTS invoices_invoice_number_key;
+CREATE UNIQUE INDEX IF NOT EXISTS invoices_account_number_key
+  ON public.invoices (account_id, invoice_number);
+```
+
+После этого каждая компания/филиал считает акты отдельно: 1, 2, 3… или 10, 11, 12… — независимо от остальных.
+
 ## Известные ограничения
 
 - **Атомарность оплаты счёта.** Server action `markInvoiceAsPaid` выполняет несколько записей через Supabase JS. На случай сбоя есть откат фонда и балансов, но идеальное решение — единая Postgres-функция (весь процесс оплаты в одной транзакции БД), вызываемая одним `rpc()`. Рекомендуется перенести шаги 1–8 в транзакцию на стороне БД.

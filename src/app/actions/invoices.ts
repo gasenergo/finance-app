@@ -34,11 +34,13 @@ export async function getInvoices(accountId?: string) {
 
 async function getNextInvoiceNumber(
   supabase: Awaited<ReturnType<typeof createClient>>,
-  _accountId: string
+  accountId: string
 ): Promise<string> {
-  // Глобальная нумерация: уникальный индекс часто на invoice_number (не по account_id).
-  void _accountId;
-  const { data: existing } = await supabase.from('invoices').select('invoice_number');
+  // Нумерация отдельно по каждому филиалу (счёту).
+  const { data: existing } = await supabase
+    .from('invoices')
+    .select('invoice_number')
+    .eq('account_id', accountId);
 
   const plainNumbers = (existing ?? [])
     .map((row) => String(row.invoice_number).trim())
